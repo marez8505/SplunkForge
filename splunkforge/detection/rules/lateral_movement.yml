@@ -1,0 +1,129 @@
+# SplunkForge Lateral Movement Detection Rules
+# MITRE ATT&CK Tactic: Lateral Movement, Credential Access
+
+- id: LAT-001
+  name: "Pass the Hash / Lateral Movement - Remote Logon Type 3 From Non-DC"
+  description: "Detects network logons (type 3) to multiple hosts from a single
+    non-DC source, indicative of lateral movement using harvested credentials."
+  mitre_attack:
+    tactic: "Lateral Movement"
+    technique: "T1021.002"
+    technique_name: "Remote Services: SMB/Windows Admin Shares"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4624 LogonType=3
+    | stats dc(ComputerName) as distinct_targets, values(ComputerName) as targets,
+            count as logon_count
+      by SubjectUserName, IpAddress
+    | where distinct_targets > 3 AND logon_count > 5
+    | eval alert_type="Possible Lateral Movement via SMB"
+    | sort -distinct_targets
+  data_sources:
+    - "Windows Security Event Log (EventCode 4624)"
+  false_positive_notes: >
+    Domain admins, backup services, SCCM, Splunk Universal Forwarder.
+    Whitelist known admin accounts and service accounts.
+  references:
+    - "https://attack.mitre.org/techniques/T1021/002/"
+
+- id: LAT-002
+  name: "LSASS Memory Access - Credential Dumping Attempt"
+  description: "Detects processes accessing LSASS memory with suspicious access
+    masks, the hallmark of tools like Mimikatz and ProcDump credential dumping."
+  mitre_attack:
+    tactic: "Credential Access"
+    technique: "T1003.001"
+    technique_name: "OS Credential Dumping: LSASS Memory"
+  severity: critical
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=10
+    | where match(TargetImage, "(?i)lsass\.exe")
+      AND match(GrantedAccess, "(0x1010|0x1410|0x147a|0x143a|0x1438|0x1fffff|0x1f1fff)")
+      AND NOT match(SourceImage,
+          "(?i)(antivirus|defender|MsMpEng|csrss|werfault|taskmgr|procexp|procexp64)")
+    | eval alert_type="LSASS Memory Dump Attempt"
+    | eval risk_score=95
+    | table _time, Computer, SourceImage, TargetImage, GrantedAccess, CallTrace
+  data_sources:
+    - "Sysmon (EventCode 10)"
+  false_positive_notes: >
+    AV/EDR solutions legitimately read LSASS. Whitelist known security tools
+    by image path and hash.
+  references:
+    - "https://attack.mitre.org/techniques/T1003/001/"
+
+- id: LAT-003
+  name: "PsExec-Style Remote Service Creation"
+  description: "Detects PsExec-style lateral movement via remote service creation
+    on target hosts, a classic attacker technique."
+  mitre_attack:
+    tactic: "Lateral Movement"
+    technique: "T1021.002"
+    technique_name: "Remote Services: SMB/Windows Admin Shares"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:System" EventCode=7045
+    | where match(ServiceName, "(?i)(PSEXESVC|RemCom|winexesvc)")
+      OR (match(ServiceName, "(?i)^[A-Za-z]{4,8}SVC$")
+          AND match(ImagePath, "(?i)\\\\(ADMIN\$|IPC\$|C\$)"))
+    | eval alert_type="PsExec-Style Remote Service"
+    | table _time, ComputerName, ServiceName, ImagePath, AccountName
+  data_sources:
+    - "Windows System Event Log (EventCode 7045)"
+  false_positive_notes: >
+    Legitimate PsExec administrative use. Verify with change management.
+    Consider blocking PsExec via AppLocker policy.
+  references:
+    - "https://attack.mitre.org/techniques/T1021/002/"
+
+- id: LAT-004
+  name: "Remote Thread Injection (Process Injection)"
+  description: "Detects remote thread creation in foreign processes, a technique
+    used for process injection (DLL injection, shellcode injection, hollowing)."
+  mitre_attack:
+    tactic: "Defense Evasion"
+    technique: "T1055"
+    technique_name: "Process Injection"
+  severity: critical
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=8
+    | where NOT match(SourceImage,
+        "(?i)(Microsoft\\.NET|Visual Studio|JetBrains|antivirus|csrss|werfault|svchost)")
+    | eval high_value_target=if(match(TargetImage,
+        "(?i)(lsass|explorer|svchost|winlogon|services|spoolsv|taskhost)\.exe"), 1, 0)
+    | eval risk_score=if(high_value_target=1, 95, 70)
+    | table _time, Computer, SourceImage, TargetImage, StartAddress, StartFunction, risk_score
+  data_sources:
+    - "Sysmon (EventCode 8)"
+  false_positive_notes: >
+    Debugging tools, profilers, AV software. This is a rare event in healthy
+    environments — most hits warrant investigation.
+  references:
+    - "https://attack.mitre.org/techniques/T1055/"
+
+- id: LAT-005
+  name: "WinRM / PSRemoting Lateral Movement"
+  description: "Detects Windows Remote Management (WinRM) connections that may
+    indicate attacker use of PowerShell Remoting for lateral movement."
+  mitre_attack:
+    tactic: "Lateral Movement"
+    technique: "T1021.006"
+    technique_name: "Remote Services: Windows Remote Management"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4624
+    LogonType=3 AuthenticationPackageName=Kerberos
+    | join type=inner IpAddress
+        [search index=main sourcetype="pan:traffic" OR sourcetype="netflow"
+         dst_port IN (5985, 5986)
+         | rename src_ip as IpAddress]
+    | stats count by SubjectUserName, IpAddress, ComputerName
+    | sort -count
+  data_sources:
+    - "Windows Security Event Log (EventCode 4624)"
+    - "Firewall logs (port 5985/5986)"
+  false_positive_notes: >
+    Legitimate PowerShell Remoting from administrators. Whitelist known jump
+    servers and admin workstations.
+  references:
+    - "https://attack.mitre.org/techniques/T1021/006/"

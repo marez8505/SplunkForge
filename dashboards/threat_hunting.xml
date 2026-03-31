@@ -1,0 +1,280 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SplunkForge — Threat Hunting Dashboard
+  =======================================
+  Interactive threat hunting workspace with:
+    - Free-form SPL search panel
+    - Process execution chain explorer
+    - Lateral movement indicators
+    - DNS anomaly detection
+    - Network connection profiling
+    - MITRE ATT&CK tactic filter
+
+  Import: Settings → User Interface → Views → Import Dashboard
+-->
+<dashboard version="1.1" theme="dark">
+  <label>SplunkForge — Threat Hunting</label>
+  <description>Interactive threat hunting and investigation workspace.</description>
+
+  <!-- =====================================================================
+       Input Controls
+       ===================================================================== -->
+  <fieldset submitButton="true" autoRun="false">
+    <input type="time" token="hunt_time">
+      <label>Hunt Window</label>
+      <default>
+        <earliest>-7d@d</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+    <input type="text" token="hunt_ip" searchWhenChanged="false">
+      <label>Focus IP (optional)</label>
+      <default>*</default>
+    </input>
+    <input type="text" token="hunt_user" searchWhenChanged="false">
+      <label>Focus User (optional)</label>
+      <default>*</default>
+    </input>
+    <input type="text" token="hunt_host" searchWhenChanged="false">
+      <label>Focus Host (optional)</label>
+      <default>*</default>
+    </input>
+    <input type="dropdown" token="hunt_tactic">
+      <label>MITRE ATT&amp;CK Tactic</label>
+      <default>all</default>
+      <choice value="all">All Tactics</choice>
+      <choice value="brute_force">Brute Force (T1110)</choice>
+      <choice value="credential_dump">Credential Dumping (T1003)</choice>
+      <choice value="lateral">Lateral Movement</choice>
+      <choice value="exfil">Exfiltration</choice>
+      <choice value="c2">Command &amp; Control</choice>
+      <choice value="persistence">Persistence</choice>
+    </input>
+  </fieldset>
+
+  <!-- =====================================================================
+       Row 1: Hunt Summary Statistics
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Hunt Scope: Distinct Hosts</title>
+      <single>
+        <search>
+          <query>index=main earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| eval target=coalesce(ComputerName, Computer, host)
+| stats dc(target) as hosts</query>
+        </search>
+      </single>
+    </panel>
+    <panel>
+      <title>Hunt Scope: Distinct Users</title>
+      <single>
+        <search>
+          <query>index=main earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| eval user=coalesce(TargetUserName, SubjectUserName, User, user, RunAsUser)
+| where user != "" AND NOT match(user,"^(SYSTEM|LOCAL SERVICE|NETWORK SERVICE|-)$")
+| stats dc(user) as users</query>
+        </search>
+      </single>
+    </panel>
+    <panel>
+      <title>Process Injection Events</title>
+      <single>
+        <search>
+          <query>index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+EventCode=8
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xD93F3C"]</option>
+        <option name="rangeValues">[0,1]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+    <panel>
+      <title>LSASS Access Attempts</title>
+      <single>
+        <search>
+          <query>index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+EventCode=10 TargetImage="*lsass*"
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xD93F3C"]</option>
+        <option name="rangeValues">[0,1]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Encoded PowerShell Events</title>
+      <single>
+        <search>
+          <query>index=main (sourcetype="WinEventLog:Security" EventCode=4688 OR
+                 sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1)
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| eval cmdline=coalesce(CommandLine,"")
+| where match(cmdline, "(?i)(-enc|-EncodedCommand)")
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xF7902B","0xD93F3C"]</option>
+        <option name="rangeValues">[0,1,10]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 2: Process Execution Chain Explorer
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Suspicious Process Execution Chains</title>
+      <table>
+        <search>
+          <query>index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| eval suspicious_parent=if(match(ParentImage,"(?i)(WINWORD|EXCEL|POWERPNT|OUTLOOK)\.exe"),1,0)
+| eval suspicious_child=if(match(Image,"(?i)(cmd|powershell|wscript|cscript|mshta|rundll32|certutil|bitsadmin)\.exe"),1,0)
+| eval office_lolbin=suspicious_parent AND suspicious_child
+| eval encoded_cmd=if(match(CommandLine,"(?i)(-enc|-EncodedCommand|IEX|downloadstring)"),1,0)
+| eval risk_score=case(
+    office_lolbin=1, 95,
+    encoded_cmd=1, 80,
+    suspicious_child=1, 60,
+    true(), 20)
+| where risk_score >= 60
+| table _time, Computer, User, ParentImage, Image, CommandLine, risk_score
+| sort -risk_score, -_time
+| head 50</query>
+        </search>
+        <option name="drilldown">row</option>
+        <format type="color" field="risk_score">
+          <colorPalette type="minMidMax" maxColor="#D93F3C" midColor="#F7902B" minColor="#65A637"/>
+          <scale type="minMidMax" maxValue="100" midValue="60" minValue="0"/>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 3: Lateral Movement Indicators
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Lateral Movement — Accounts Accessing Multiple Hosts</title>
+      <chart>
+        <search>
+          <query>index=main sourcetype="WinEventLog:Security" EventCode=4624 LogonType=3
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| stats dc(ComputerName) as target_hosts, count as logons
+  by SubjectUserName
+| where target_hosts > 3 AND NOT match(SubjectUserName,"^(SYSTEM|-|ANONYMOUS)$")
+| sort -target_hosts
+| head 20</query>
+        </search>
+        <option name="charting.chart">bubble</option>
+        <option name="charting.drilldown">all</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Pass-the-Hash Indicators (Type 3 from New Hosts)</title>
+      <table>
+        <search>
+          <query>index=main sourcetype="WinEventLog:Security" EventCode=4624 LogonType=3
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| stats dc(ComputerName) as hosts, values(ComputerName) as target_hosts, count
+  by IpAddress, SubjectUserName
+| where hosts > 2
+| sort -hosts
+| head 20
+| rename IpAddress as "Source IP", SubjectUserName as "Username",
+         hosts as "Distinct Hosts", target_hosts as "Targets"</query>
+        </search>
+        <option name="drilldown">row</option>
+      </table>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 4: DNS Anomaly Detection
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>DNS Tunneling Indicators (Long Subdomain Queries)</title>
+      <table>
+        <search>
+          <query>index=main sourcetype="stream:dns"
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| eval query_len=len(query)
+| where query_len > 50
+| stats count as queries, avg(query_len) as avg_len,
+        dc(query) as unique_queries, values(record_type) as types
+  by src_ip
+| where queries > 10
+| eval risk=case(queries > 100,"CRITICAL", queries > 30,"HIGH", true(),"MEDIUM")
+| sort -queries
+| head 20</query>
+        </search>
+        <option name="drilldown">row</option>
+        <format type="color" field="risk">
+          <colorPalette type="map">{"CRITICAL":"#D93F3C","HIGH":"#F7902B","MEDIUM":"#FFD700"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+    <panel>
+      <title>Top DNS Query Targets (External)</title>
+      <chart>
+        <search>
+          <query>index=main sourcetype="stream:dns"
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| where NOT match(answer,"^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)")
+| rex field=query "(?:[^.]+\.)*(?P&lt;parent_domain&gt;[^.]+\.[^.]+)$"
+| stats count by parent_domain
+| sort -count
+| head 20</query>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.chart.orientation">horizontal</option>
+      </chart>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 5: Network Beacon Analysis
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Potential C2 Beaconing (Regular Connection Intervals)</title>
+      <table>
+        <search>
+          <query>index=main sourcetype="pan:traffic" action=allow
+earliest=$hunt_time.earliest$ latest=$hunt_time.latest$
+| where NOT match(dst_ip,"^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)")
+| sort _time
+| streamstats current=f last(_time) as prev_time by src_ip, dst_ip
+| eval interval=_time-prev_time
+| where interval > 0 AND interval &lt; 3600
+| stats count as connections, avg(interval) as avg_interval,
+        stdev(interval) as stdev_interval
+  by src_ip, dst_ip
+| where connections > 10 AND stdev_interval &lt; (avg_interval * 0.25)
+| eval jitter_pct=round(stdev_interval/avg_interval*100,1)
+| eval beacon_interval_min=round(avg_interval/60,1)
+| eval risk=case(jitter_pct &lt; 5,"CRITICAL", jitter_pct &lt; 15,"HIGH", true(),"MEDIUM")
+| sort -connections
+| head 20
+| rename src_ip as "Source", dst_ip as "Destination",
+         beacon_interval_min as "Interval (min)", jitter_pct as "Jitter %",
+         connections as Connections, risk as Risk</query>
+        </search>
+        <option name="drilldown">row</option>
+        <format type="color" field="Risk">
+          <colorPalette type="map">{"CRITICAL":"#D93F3C","HIGH":"#F7902B","MEDIUM":"#FFD700"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+</dashboard>

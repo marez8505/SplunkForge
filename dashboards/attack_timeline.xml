@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SplunkForge — Attack Timeline Dashboard
+  ========================================
+  Visual timeline of correlated attack events including:
+    - Attack kill chain timeline by MITRE tactic
+    - Per-host attack sequence visualization
+    - Event correlation across sourcetypes
+    - Attacker IP drill-down
+    - Attack phase progression indicator
+
+  Import: Settings → User Interface → Views → Import Dashboard
+  Best used with SplunkForge scenario output data.
+-->
+<dashboard version="1.1" theme="dark">
+  <label>SplunkForge — Attack Timeline</label>
+  <description>Correlated attack event timeline visualization for SplunkForge scenarios.</description>
+
+  <!-- =====================================================================
+       Time Range + Investigation Controls
+       ===================================================================== -->
+  <fieldset submitButton="true" autoRun="false">
+    <input type="time" token="tl_time">
+      <label>Investigation Window</label>
+      <default>
+        <earliest>-4h@m</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+    <input type="text" token="tl_attacker_ip" searchWhenChanged="false">
+      <label>Attacker/Pivot IP</label>
+      <default>*</default>
+    </input>
+    <input type="dropdown" token="tl_scenario">
+      <label>Scenario Filter</label>
+      <default>all</default>
+      <choice value="all">All Events</choice>
+      <choice value="brute_force">Brute Force</choice>
+      <choice value="lateral_movement">Lateral Movement</choice>
+      <choice value="ransomware">Ransomware</choice>
+      <choice value="data_exfiltration">Data Exfiltration</choice>
+      <choice value="insider_threat">Insider Threat</choice>
+    </input>
+    <input type="dropdown" token="tl_min_severity">
+      <label>Min Severity</label>
+      <default>medium</default>
+      <choice value="informational">All</choice>
+      <choice value="medium">Medium+</choice>
+      <choice value="high">High+</choice>
+      <choice value="critical">Critical Only</choice>
+    </input>
+  </fieldset>
+
+  <!-- =====================================================================
+       Row 1: Attack Phase Timeline (Activity over time by tactic)
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Attack Activity Timeline — Events Over Time</title>
+      <chart>
+        <search>
+          <query>index=main severity IN ("medium","high","critical")
+earliest=$tl_time.earliest$ latest=$tl_time.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| eval tactic=case(
+    sourcetype="WinEventLog:Security" AND EventCode=4625, "Credential Access",
+    sourcetype="WinEventLog:Security" AND EventCode=4624 AND LogonType=3, "Lateral Movement",
+    sourcetype="WinEventLog:Security" AND EventCode=4624, "Initial Access",
+    sourcetype="WinEventLog:Security" AND EventCode IN (4698,4720,7045), "Persistence",
+    sourcetype="WinEventLog:PowerShell", "Execution",
+    sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" AND EventCode=8, "Defense Evasion",
+    sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" AND EventCode=10, "Credential Access",
+    sourcetype="stream:dns" AND len(query)>50, "Exfiltration",
+    sourcetype="proxy" AND bytes_out>10000000, "Exfiltration",
+    sourcetype="pan:traffic", "Command and Control",
+    true(), "Other")
+| timechart span=5m count by tactic limit=15</query>
+        </search>
+        <option name="charting.chart">area</option>
+        <option name="charting.chart.stackMode">stacked</option>
+        <option name="charting.legend.placement">bottom</option>
+        <option name="charting.axisTitleX.text">Time</option>
+        <option name="charting.axisTitleY.text">Event Count</option>
+        <option name="charting.drilldown">all</option>
+        <option name="charting.seriesColors">["#D93F3C","#F7902B","#FFD700","#65A637","#4E9FD4","#9B59B6","#1ABC9C","#E74C3C"]</option>
+      </chart>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 2: Kill Chain Phase Progression
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Attack Kill Chain — Phase Progression</title>
+      <table>
+        <search>
+          <query>index=main severity IN ("high","critical")
+earliest=$tl_time.earliest$ latest=$tl_time.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| eval phase=case(
+    EventCode=4625, "1 - Reconnaissance/Brute Force",
+    EventCode=4624 AND LogonType=10, "2 - Initial Access (Remote)",
+    EventCode=4624 AND LogonType=3, "3 - Lateral Movement",
+    EventCode IN (4688,1) AND match(coalesce(CommandLine,""),"(?i)(whoami|net user|systeminfo|ipconfig)"), "4 - Discovery",
+    EventCode=10 AND match(coalesce(TargetImage,""),"lsass"), "5 - Credential Dumping",
+    EventCode=8, "5 - Process Injection",
+    EventCode IN (4698,7045) AND severity="high", "6 - Persistence",
+    match(coalesce(sourcetype,""),"PowerShell") AND match(coalesce(ScriptBlockText,""),"(?i)(disable|stop-service|set-mppreference)"), "7 - Defense Evasion",
+    match(coalesce(sourcetype,""),"dns") AND len(coalesce(query,""))>50, "8 - Exfiltration (DNS)",
+    match(coalesce(sourcetype,""),"proxy") AND coalesce(bytes_out,0)>10000000, "8 - Exfiltration (HTTP)",
+    true(), "9 - Unknown Phase")
+| eval host_ctx=coalesce(ComputerName, Computer, host, "unknown")
+| eval user_ctx=coalesce(TargetUserName, SubjectUserName, User, user, "-")
+| eval evt_id=coalesce(EventCode, EventID, "-")
+| eval src_ip_ctx=coalesce(src_ip, IpAddress, clientip, SourceIp, "-")
+| table _time, phase, sourcetype, host_ctx, user_ctx, src_ip_ctx, evt_id, severity
+| sort _time
+| rename phase as "Kill Chain Phase", sourcetype as "Source Type",
+         host_ctx as Host, user_ctx as User, src_ip_ctx as "Source IP",
+         evt_id as "Event ID", severity as Severity</query>
+        </search>
+        <option name="drilldown">row</option>
+        <option name="count">20</option>
+        <format type="color" field="Severity">
+          <colorPalette type="map">{"critical":"#D93F3C","high":"#F7902B"}</colorPalette>
+        </format>
+        <format type="color" field="Kill Chain Phase">
+          <colorPalette type="map">{
+            "1 - Reconnaissance/Brute Force":"#9B59B6",
+            "2 - Initial Access (Remote)":"#E74C3C",
+            "3 - Lateral Movement":"#F7902B",
+            "4 - Discovery":"#FFD700",
+            "5 - Credential Dumping":"#D93F3C",
+            "5 - Process Injection":"#D93F3C",
+            "6 - Persistence":"#E67E22",
+            "7 - Defense Evasion":"#1ABC9C",
+            "8 - Exfiltration (DNS)":"#4E9FD4",
+            "8 - Exfiltration (HTTP)":"#2980B9"
+          }</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 3: Per-Host Activity Heatmap + Source IP Drill-down
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Per-Host Attack Activity Summary</title>
+      <table>
+        <search>
+          <query>index=main severity IN ("medium","high","critical")
+earliest=$tl_time.earliest$ latest=$tl_time.latest$
+| eval host_ctx=coalesce(ComputerName, Computer, host, "unknown")
+| stats count as total_events,
+        count(eval(severity="critical")) as critical_count,
+        count(eval(severity="high")) as high_count,
+        dc(sourcetype) as data_sources,
+        dc(coalesce(src_ip, IpAddress, clientip, SourceIp)) as unique_sources,
+        min(_time) as first_seen,
+        max(_time) as last_seen
+  by host_ctx
+| eval duration_min=round((last_seen-first_seen)/60,0)
+| eval risk_score=critical_count*10 + high_count*5
+| convert timeformat="%Y-%m-%d %H:%M:%S" ctime(first_seen) ctime(last_seen)
+| sort -risk_score
+| head 20
+| rename host_ctx as Host, total_events as "Total Events",
+         critical_count as "Critical", high_count as "High",
+         data_sources as "Data Sources", unique_sources as "Unique Sources",
+         duration_min as "Duration (min)", risk_score as "Risk Score"</query>
+        </search>
+        <option name="drilldown">row</option>
+        <format type="color" field="Risk Score">
+          <colorPalette type="minMidMax" maxColor="#D93F3C" midColor="#F7902B" minColor="#65A637"/>
+          <scale type="minMidMax" maxValue="100" midValue="30" minValue="0"/>
+        </format>
+      </table>
+    </panel>
+    <panel>
+      <title>Cross-Sourcetype Correlation by Source IP</title>
+      <table>
+        <search>
+          <query>index=main severity IN ("medium","high","critical")
+earliest=$tl_time.earliest$ latest=$tl_time.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| where src != "" AND src != "-"
+| stats dc(sourcetype) as sourcetypes_seen,
+        values(sourcetype) as sourcetype_list,
+        count as events,
+        dc(coalesce(ComputerName,Computer,host)) as hosts_targeted
+  by src
+| where sourcetypes_seen > 1
+| sort -events
+| head 20
+| rename src as "Source IP", sourcetypes_seen as "Sourcetypes", 
+         sourcetype_list as "Seen In", events as Events,
+         hosts_targeted as "Hosts Targeted"</query>
+        </search>
+        <option name="drilldown">row</option>
+      </table>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 4: Attacker IP Time Sequence
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Attacker Activity Sequence (All Events for Top Source IPs)</title>
+      <table>
+        <search>
+          <query>index=main severity IN ("high","critical")
+earliest=$tl_time.earliest$ latest=$tl_time.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| eval user=coalesce(TargetUserName, SubjectUserName, User, user, "-")
+| eval evt=coalesce(EventCode,EventID,"-")
+| eval desc=case(
+    EventCode=4625, "Failed Login",
+    EventCode=4624, "Successful Login",
+    EventCode=4648, "Explicit Credential Use",
+    EventCode=4688 OR EventCode=1, "Process Created",
+    EventCode=7045, "Service Installed",
+    EventCode=4698, "Scheduled Task Created",
+    EventCode=8, "Remote Thread Injection",
+    EventCode=10, "Process Memory Access",
+    EventCode=11, "File Created",
+    EventCode IN (12,13,14), "Registry Modified",
+    EventCode=22, "DNS Query",
+    true(), sourcetype)
+| table _time, src, user, desc, severity, host
+| sort _time
+| head 100</query>
+        </search>
+        <option name="drilldown">row</option>
+        <option name="count">20</option>
+        <format type="color" field="severity">
+          <colorPalette type="map">{"critical":"#D93F3C","high":"#F7902B"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+</dashboard>

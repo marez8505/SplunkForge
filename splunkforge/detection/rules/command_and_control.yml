@@ -1,0 +1,144 @@
+# SplunkForge Command and Control Detection Rules
+# MITRE ATT&CK Tactic: Command and Control, Defense Evasion
+
+- id: C2-001
+  name: "Periodic C2 Beaconing - Regular Outbound Connection Intervals"
+  description: "Detects C2 beaconing by identifying suspiciously regular outbound
+    connection intervals to a single external IP — most C2 frameworks have
+    configurable beacon intervals with low jitter."
+  mitre_attack:
+    tactic: "Command and Control"
+    technique: "T1071.001"
+    technique_name: "Application Layer Protocol: Web Protocols"
+  severity: high
+  spl: |
+    index=main sourcetype="pan:traffic" action=allow
+    | where NOT match(dst_ip, "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)")
+    | sort _time
+    | streamstats current=f last(_time) as prev_time by src_ip, dst_ip
+    | eval interval_seconds=_time-prev_time
+    | where interval_seconds > 0 AND interval_seconds < 3600
+    | stats count as connections,
+            avg(interval_seconds) as avg_interval,
+            stdev(interval_seconds) as interval_stdev,
+            min(interval_seconds) as min_interval,
+            max(interval_seconds) as max_interval
+      by src_ip, dst_ip
+    | where connections > 10
+      AND avg_interval > 5
+      AND interval_stdev < (avg_interval * 0.20)
+    | eval jitter_pct=round(interval_stdev/avg_interval*100, 1)
+    | eval alert_type="C2 Beacon Pattern Detected"
+    | sort -connections
+  data_sources:
+    - "Firewall traffic logs"
+  false_positive_notes: >
+    NTP, heartbeat monitoring, certificate status checks, chat applications.
+    Whitelist known services. Focus on low-jitter patterns to non-business IPs.
+  references:
+    - "https://attack.mitre.org/techniques/T1071/001/"
+
+- id: C2-002
+  name: "Suspicious Outbound Connection on Non-Standard Port"
+  description: "Detects outbound connections from internal workstations to external
+    IPs on non-standard ports commonly used by C2 frameworks."
+  mitre_attack:
+    tactic: "Command and Control"
+    technique: "T1571"
+    technique_name: "Non-Standard Port"
+  severity: high
+  spl: |
+    index=main sourcetype="pan:traffic" action=allow
+    | where NOT match(dst_ip, "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)")
+    | where dst_port NOT IN (80, 443, 53, 25, 465, 587, 110, 995, 143, 993,
+                              22, 21, 3389, 8080, 8443, 8888, 9443)
+    | stats count by src_ip, dst_ip, dst_port
+    | where count > 5
+    | eval alert_type="Unusual Outbound Port"
+    | sort -count
+  data_sources:
+    - "Firewall traffic logs"
+  false_positive_notes: >
+    Custom business applications, gaming, VoIP. Build an allowlist of
+    approved non-standard ports for your environment.
+  references:
+    - "https://attack.mitre.org/techniques/T1571/"
+
+- id: C2-003
+  name: "DNS over HTTPS (DoH) to Non-Corporate Resolver"
+  description: "Detects DNS-over-HTTPS traffic bypassing corporate DNS controls,
+    used by attackers to evade DNS monitoring and C2 via encrypted DNS."
+  mitre_attack:
+    tactic: "Command and Control"
+    technique: "T1071.004"
+    technique_name: "Application Layer Protocol: DNS"
+  severity: medium
+  spl: |
+    index=main sourcetype="pan:traffic" dst_port=443 action=allow
+    | where match(dst_ip,
+        "^(1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|149\.112\.112\.112|208\.67\.)") 
+    | stats count as doh_queries, dc(src_ip) as source_count
+      by dst_ip
+    | where doh_queries > 100
+    | eval alert_type="DNS over HTTPS to Public Resolver"
+  data_sources:
+    - "Firewall traffic logs"
+  false_positive_notes: >
+    Firefox and Chrome may auto-configure DoH. Enforce corporate DNS via
+    Group Policy and block DoH at the perimeter. Alert on unauthorized hosts.
+  references:
+    - "https://attack.mitre.org/techniques/T1071/004/"
+
+- id: C2-004
+  name: "Protocol Tunneling - Non-HTTP Data in HTTP Traffic"
+  description: "Detects potential protocol tunneling where C2 data is encoded
+    within HTTP requests to blend with legitimate web traffic."
+  mitre_attack:
+    tactic: "Command and Control"
+    technique: "T1572"
+    technique_name: "Protocol Tunneling"
+  severity: high
+  spl: |
+    index=main sourcetype="proxy" http_method="POST"
+    | where NOT match(url, "(?i)(microsoft|google|amazon|akamai|cloudflare|azure)")
+    | where NOT match(url, "(?i)\\.(jpg|jpeg|png|gif|css|js|woff|ico)$")
+    | stats sum(bytes_out) as total_posted,
+            count as post_count,
+            avg(bytes_out) as avg_post_size,
+            dc(url) as unique_urls
+      by src_ip, _time
+    | where post_count > 20 AND avg_post_size > 5000
+    | eval alert_type="Suspicious Outbound POST Volume"
+    | sort -total_posted
+  data_sources:
+    - "Web proxy logs"
+  false_positive_notes: >
+    Web applications, upload services, telemetry agents. Baseline per-host
+    POST behavior and alert on significant deviations.
+  references:
+    - "https://attack.mitre.org/techniques/T1572/"
+
+- id: C2-005
+  name: "HTTPS Certificate Anomaly - Self-Signed to New External IP"
+  description: "Detects HTTPS connections to new external IPs where the TLS certificate
+    is self-signed — a common indicator of attacker-controlled C2 infrastructure."
+  mitre_attack:
+    tactic: "Command and Control"
+    technique: "T1071.001"
+    technique_name: "Application Layer Protocol: Web Protocols"
+  severity: high
+  spl: |
+    index=main sourcetype="stream:tcp" dest_port=443
+    | where match(ssl_issuer, "(?i)(self.signed|unknown|localhost|test)")
+      OR (ssl_issuer=ssl_subject AND ssl_issuer!="")
+    | stats count, values(ssl_subject) as cert_subject, values(ssl_issuer) as cert_issuer
+      by src_ip, dest_ip
+    | eval alert_type="Self-Signed Certificate on External HTTPS"
+    | sort -count
+  data_sources:
+    - "Splunk Stream TLS/SSL logs"
+  false_positive_notes: >
+    Internal development servers, home routers, test environments.
+    Focus on external IPs with new first-seen dates.
+  references:
+    - "https://attack.mitre.org/techniques/T1071/001/"

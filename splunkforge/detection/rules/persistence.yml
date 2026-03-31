@@ -1,0 +1,106 @@
+# SplunkForge Persistence Detection Rules
+# MITRE ATT&CK Tactic: Persistence
+
+- id: PERS-001
+  name: "Suspicious Registry Run Key Modification"
+  description: "Detects new values written to registry autorun keys commonly used
+    by malware for persistence (Run, RunOnce, Winlogon, etc.)."
+  mitre_attack:
+    tactic: "Persistence"
+    technique: "T1547.001"
+    technique_name: "Boot/Logon Autostart Execution: Registry Run Keys / Startup Folder"
+  severity: high
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    EventCode IN (12, 13, 14)
+    | where match(TargetObject,
+        "(?i)(\\\\CurrentVersion\\\\Run|\\\\Winlogon|\\\\Explorer\\\\Shell Folders|
+         \\\\Policies.*Run|\\\\CurrentVersion\\\\RunOnce|Image File Execution Options)")
+    | eval suspicious_path=if(match(Details, "(?i)(\\\\Temp\\\\|\\\\AppData\\\\Roaming\\\\|\\\\ProgramData\\\\)"), 1, 0)
+    | where suspicious_path=1
+    | eval alert_type="Suspicious Registry Persistence"
+    | table _time, Computer, Image, TargetObject, Details
+  data_sources:
+    - "Sysmon (EventCode 12, 13, 14)"
+  false_positive_notes: >
+    Legitimate software installers. Whitelist known good software hashes.
+    Focus on paths in %TEMP%, %APPDATA%, and non-standard locations.
+  references:
+    - "https://attack.mitre.org/techniques/T1547/001/"
+
+- id: PERS-002
+  name: "Scheduled Task Created by Unusual Process"
+  description: "Detects scheduled task creation by processes that should not normally
+    be creating tasks, such as cmd.exe, PowerShell, or LOLBins."
+  mitre_attack:
+    tactic: "Persistence"
+    technique: "T1053.005"
+    technique_name: "Scheduled Task/Job: Scheduled Task"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4698
+    | eval suspicious=if(match(TaskContent,
+        "(?i)(\\\\Temp\\\\|powershell|cmd\.exe|wscript|mshta|regsvr32|rundll32|certutil|bitsadmin)"),
+        1, 0)
+    | where suspicious=1
+    | table _time, ComputerName, SubjectUserName, TaskName, TaskContent
+    | sort -_time
+  data_sources:
+    - "Windows Security Event Log (EventCode 4698)"
+  false_positive_notes: >
+    Software installation creates scheduled tasks. Review task name and
+    command against known software inventory.
+  references:
+    - "https://attack.mitre.org/techniques/T1053/005/"
+
+- id: PERS-003
+  name: "Suspicious Windows Service Installed"
+  description: "Detects installation of Windows services with binary paths in
+    suspicious locations (Temp, AppData, ProgramData) or with suspicious names."
+  mitre_attack:
+    tactic: "Persistence"
+    technique: "T1543.003"
+    technique_name: "Create or Modify System Process: Windows Service"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:System" EventCode=7045
+    | eval suspicious_path=if(match(ImagePath,
+        "(?i)(\\\\Temp\\\\|\\\\AppData\\\\|\\\\ProgramData\\\\[^\\\\]+\\.exe|\\\\Users\\\\[^\\\\]+\\\\Desktop)"),
+        1, 0)
+    | where suspicious_path=1
+    | table _time, ComputerName, ServiceName, ImagePath, StartType, AccountName
+    | sort -_time
+  data_sources:
+    - "Windows System Event Log (EventCode 7045)"
+  false_positive_notes: >
+    Some legitimate installers may write to ProgramData. Verify service
+    name against known software signatures.
+  references:
+    - "https://attack.mitre.org/techniques/T1543/003/"
+
+- id: PERS-004
+  name: "WMI Subscription-Based Persistence"
+  description: "Detects WMI event subscription creation, a sophisticated
+    fileless persistence technique that survives reboots."
+  mitre_attack:
+    tactic: "Persistence"
+    technique: "T1546.003"
+    technique_name: "Event Triggered Execution: Windows Management Instrumentation Event Subscription"
+  severity: critical
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    EventCode IN (19, 20, 21)
+    | eval event_desc=case(
+        EventCode=19, "WMI Filter Created",
+        EventCode=20, "WMI Consumer Created",
+        EventCode=21, "WMI Binding Created",
+        true(), "WMI Event")
+    | table _time, Computer, User, event_desc, Name, Type, Destination, Consumer, Filter
+    | sort -_time
+  data_sources:
+    - "Sysmon (EventCode 19, 20, 21)"
+  false_positive_notes: >
+    Legitimate monitoring software (SCCM, SolarWinds) may use WMI subscriptions.
+    Whitelist known management platforms.
+  references:
+    - "https://attack.mitre.org/techniques/T1546/003/"

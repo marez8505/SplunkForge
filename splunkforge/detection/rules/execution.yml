@@ -1,0 +1,140 @@
+# SplunkForge Execution Detection Rules
+# MITRE ATT&CK Tactics: Execution, Defense Evasion
+
+- id: EXEC-001
+  name: "Suspicious PowerShell Execution - Encoded Command"
+  description: "Detects PowerShell execution with -EncodedCommand flag, commonly
+    used by attackers to obfuscate malicious scripts."
+  mitre_attack:
+    tactic: "Execution"
+    technique: "T1059.001"
+    technique_name: "Command and Scripting Interpreter: PowerShell"
+  severity: high
+  spl: |
+    index=main (sourcetype="WinEventLog:Security" EventCode=4688) OR
+               (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1)
+    | eval image=coalesce(NewProcessName, Image)
+    | eval cmdline=coalesce(CommandLine, ProcessCommandLine)
+    | where match(image, "(?i)powershell(\.exe)?")
+      AND match(cmdline, "(?i)(-enc|-EncodedCommand|-ec\s)")
+    | eval risk_score=80
+    | table _time, ComputerName, Computer, image, cmdline, SubjectUserName, User
+  data_sources:
+    - "Windows Security Event Log (EventCode 4688)"
+    - "Sysmon (EventCode 1)"
+    - "Windows PowerShell Event Log (EventCode 4104)"
+  false_positive_notes: >
+    Some legitimate IT automation tools use encoded commands. Whitelist known
+    admin scripts by hash or parent process.
+  references:
+    - "https://attack.mitre.org/techniques/T1059/001/"
+    - "https://github.com/SigmaHQ/sigma/blob/master/rules/windows/process_creation/proc_creation_win_powershell_encode.yml"
+
+- id: EXEC-002
+  name: "Suspicious Process: LOLBIN Spawned by Office Application"
+  description: "Detects Living-off-the-Land binaries (LOLBins) spawned by Microsoft
+    Office applications — a classic macro malware execution pattern."
+  mitre_attack:
+    tactic: "Execution"
+    technique: "T1204.002"
+    technique_name: "User Execution: Malicious File"
+  severity: critical
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1
+    | eval office_parent=if(match(ParentImage,
+        "(?i)(WINWORD|EXCEL|POWERPNT|OUTLOOK|ONENOTE|MSACCESS|MSPUB)\.exe"), 1, 0)
+    | eval lolbin_child=if(match(Image,
+        "(?i)(cmd|powershell|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|wmic)\.exe"), 1, 0)
+    | where office_parent=1 AND lolbin_child=1
+    | eval alert_type="Office Macro Spawning LOLBin"
+    | eval risk_score=95
+    | table _time, Computer, User, ParentImage, Image, CommandLine
+  data_sources:
+    - "Sysmon (EventCode 1)"
+  false_positive_notes: >
+    Very rare in normal environments. Any hit should be investigated.
+    Some PDF readers may trigger false positives on print/export.
+  references:
+    - "https://attack.mitre.org/techniques/T1204/002/"
+
+- id: EXEC-003
+  name: "WMI Command Execution (Lateral Movement or Persistence)"
+  description: "Detects WMI being used for remote command execution or persistence,
+    a technique favored for living off the land and evading detection."
+  mitre_attack:
+    tactic: "Execution"
+    technique: "T1047"
+    technique_name: "Windows Management Instrumentation"
+  severity: high
+  spl: |
+    index=main (sourcetype="WinEventLog:Security" EventCode=4688) OR
+               (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1)
+    | eval cmdline=coalesce(CommandLine, ProcessCommandLine)
+    | eval image=coalesce(NewProcessName, Image)
+    | where match(image, "(?i)wmic\.exe")
+      AND match(cmdline, "(?i)(process\s+call\s+create|/node:|shadowcopy|delete)")
+    | eval risk_score=75
+    | table _time, Computer, User, cmdline
+  data_sources:
+    - "Windows Security Event Log (EventCode 4688)"
+    - "Sysmon (EventCode 1)"
+  false_positive_notes: >
+    SCCM deployments, legitimate remote management tools. Correlate with
+    parent process and user context.
+  references:
+    - "https://attack.mitre.org/techniques/T1047/"
+
+- id: EXEC-004
+  name: "Malicious Use of Certutil (Download Cradle)"
+  description: "Detects certutil.exe being used to download files from the internet,
+    a common Living-off-the-Land technique for fetching payloads."
+  mitre_attack:
+    tactic: "Defense Evasion"
+    technique: "T1218"
+    technique_name: "System Binary Proxy Execution"
+  severity: high
+  spl: |
+    index=main (sourcetype="WinEventLog:Security" EventCode=4688) OR
+               (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1)
+    | eval cmdline=coalesce(CommandLine, ProcessCommandLine)
+    | eval image=coalesce(NewProcessName, Image)
+    | where match(image, "(?i)certutil\.exe")
+      AND match(cmdline, "(?i)(-urlcache|-decode|-encode|-split|-f\s+(https?|ftp)://)")
+    | eval alert_type="Certutil Download Cradle"
+    | eval risk_score=85
+    | table _time, Computer, User, cmdline
+  data_sources:
+    - "Windows Security Event Log (EventCode 4688)"
+    - "Sysmon (EventCode 1)"
+  false_positive_notes: >
+    Legitimate certificate operations. Focus on -urlcache and HTTP/FTP URLs
+    rather than local file operations.
+  references:
+    - "https://attack.mitre.org/techniques/T1218/"
+    - "https://lolbas-project.github.io/lolbas/Binaries/Certutil/"
+
+- id: EXEC-005
+  name: "PowerShell Script Block Logging - Suspicious Keywords"
+  description: "Detects PowerShell script blocks containing known offensive keywords:
+    Invoke-Mimikatz, IEX download cradles, Empire, Cobalt Strike artifacts."
+  mitre_attack:
+    tactic: "Execution"
+    technique: "T1059.001"
+    technique_name: "Command and Scripting Interpreter: PowerShell"
+  severity: critical
+  spl: |
+    index=main sourcetype="WinEventLog:PowerShell" EventCode=4104
+    | where match(ScriptBlockText,
+        "(?i)(invoke-mimikatz|invoke-expression|iex\(|net\.webclient|downloadstring|
+         downloadfile|shellcode|reflective|empire|cobaltstr|meterpreter|
+         set-mppreference.*disable|add-mppreference.*exclusion)")
+    | eval risk_score=90
+    | table _time, Computer, RunAsUser, ScriptBlockText
+    | sort -_time
+  data_sources:
+    - "Windows PowerShell Event Log (EventCode 4104)"
+  false_positive_notes: >
+    Security testing tools running from admin context. Whitelist by hash
+    and authorized user accounts only.
+  references:
+    - "https://attack.mitre.org/techniques/T1059/001/"

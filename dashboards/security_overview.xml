@@ -1,0 +1,246 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SplunkForge — Security Overview Dashboard
+  ==========================================
+  Provides a high-level SIEM security posture view including:
+    - Total event volume with trend
+    - Severity distribution
+    - Top source IPs by event count
+    - Authentication failure heatmap
+    - Real-time alert feed
+    - Event type breakdown by sourcetype
+
+  Import: Settings → User Interface → Views → Import Dashboard
+  Index:  main (adjust to your environment)
+  Requires: SplunkForge-generated events or real security event data
+-->
+<dashboard version="1.1" theme="dark">
+  <label>SplunkForge — Security Overview</label>
+  <description>High-level security posture dashboard for SplunkForge generated events.</description>
+
+  <!-- =====================================================================
+       Time Range Picker
+       ===================================================================== -->
+  <fieldset submitButton="false" autoRun="true">
+    <input type="time" token="time_range">
+      <label>Time Range</label>
+      <default>
+        <earliest>-24h@h</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+    <input type="dropdown" token="index_tok">
+      <label>Index</label>
+      <default>main</default>
+      <choice value="main">main</choice>
+      <choice value="*">All Indexes</choice>
+    </input>
+    <input type="dropdown" token="severity_filter">
+      <label>Min Severity</label>
+      <default>informational</default>
+      <choice value="informational">All</choice>
+      <choice value="medium">Medium+</choice>
+      <choice value="high">High+</choice>
+      <choice value="critical">Critical Only</choice>
+    </input>
+  </fieldset>
+
+  <!-- =====================================================================
+       Row 1: KPI Single-Value Panels
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Total Events</title>
+      <single>
+        <search>
+          <query>index=$index_tok$ earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count</query>
+          <earliest>$time_range.earliest$</earliest>
+          <latest>$time_range.latest$</latest>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xF7902B","0xD93F3C"]</option>
+        <option name="useColors">true</option>
+        <option name="trendDisplayMode">absolute</option>
+        <option name="trendInterval">-24h</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Critical Alerts (Last 24h)</title>
+      <single>
+        <search>
+          <query>index=$index_tok$ severity=critical earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xF7902B","0xD93F3C"]</option>
+        <option name="rangeValues">[0,5,10]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Failed Authentications</title>
+      <single>
+        <search>
+          <query>index=$index_tok$ sourcetype="WinEventLog:Security" EventCode=4625
+earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xF7902B","0xD93F3C"]</option>
+        <option name="rangeValues">[0,50,200]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+    <panel>
+      <title>Unique Source IPs</title>
+      <single>
+        <search>
+          <query>index=$index_tok$ earliest=$time_range.earliest$ latest=$time_range.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| stats dc(src) as unique_ips</query>
+        </search>
+      </single>
+    </panel>
+    <panel>
+      <title>Suspicious Processes</title>
+      <single>
+        <search>
+          <query>index=$index_tok$ sourcetype IN ("WinEventLog:Security","XmlWinEventLog:Microsoft-Windows-Sysmon/Operational")
+EventCode IN (4688, 1)
+earliest=$time_range.earliest$ latest=$time_range.latest$
+| eval cmdline=coalesce(CommandLine, ProcessCommandLine, "")
+| where match(cmdline, "(?i)(-enc|-EncodedCommand|IEX|invoke-expression|mshta|regsvr32|certutil -urlcache)")
+| stats count</query>
+        </search>
+        <option name="colorMode">block</option>
+        <option name="rangeColors">["0x65A637","0xF7902B","0xD93F3C"]</option>
+        <option name="rangeValues">[0,1,5]</option>
+        <option name="useColors">true</option>
+      </single>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 2: Event Volume Over Time + Severity Distribution
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Event Volume Over Time</title>
+      <chart>
+        <search>
+          <query>index=$index_tok$ earliest=$time_range.earliest$ latest=$time_range.latest$
+| timechart span=1h count by sourcetype limit=7</query>
+        </search>
+        <option name="charting.chart">area</option>
+        <option name="charting.chart.stackMode">stacked</option>
+        <option name="charting.legend.placement">bottom</option>
+        <option name="charting.axisTitleX.text">Time</option>
+        <option name="charting.axisTitleY.text">Event Count</option>
+        <option name="charting.drilldown">all</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Severity Distribution</title>
+      <chart>
+        <search>
+          <query>index=$index_tok$ severity=*
+earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count by severity
+| eval sort_order=case(severity="critical",1, severity="high",2,
+    severity="medium",3, severity="low",4, true(),5)
+| sort sort_order</query>
+        </search>
+        <option name="charting.chart">pie</option>
+        <option name="charting.drilldown">all</option>
+        <option name="charting.seriesColors">["#D93F3C","#F7902B","#FFD700","#65A637","#999999"]</option>
+      </chart>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 3: Top Source IPs + Authentication Failures
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Top Source IPs by Event Count</title>
+      <chart>
+        <search>
+          <query>index=$index_tok$ earliest=$time_range.earliest$ latest=$time_range.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp)
+| where src != ""
+| stats count by src
+| sort -count
+| head 15</query>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.chart.showDataLabels">all</option>
+        <option name="charting.axisTitleX.text">Event Count</option>
+        <option name="charting.axisTitleY.text">Source IP</option>
+        <option name="charting.drilldown">all</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>Authentication Failures by Source IP</title>
+      <table>
+        <search>
+          <query>index=$index_tok$ sourcetype="WinEventLog:Security" EventCode=4625
+earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count as failed_attempts, dc(TargetUserName) as distinct_users,
+        values(TargetUserName) as targeted_users
+  by IpAddress
+| eval risk=case(failed_attempts > 50,"CRITICAL", failed_attempts > 20,"HIGH",
+    failed_attempts > 10,"MEDIUM", true(),"LOW")
+| sort -failed_attempts
+| head 20
+| rename IpAddress as "Source IP", failed_attempts as "Failed Attempts",
+         distinct_users as "Users Targeted", risk as "Risk Level"</query>
+        </search>
+        <option name="drilldown">cell</option>
+        <option name="count">10</option>
+        <format type="color" field="Risk Level">
+          <colorPalette type="map">{"CRITICAL": "#D93F3C", "HIGH": "#F7902B", "MEDIUM": "#FFD700"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+
+  <!-- =====================================================================
+       Row 4: Sourcetype Breakdown + Malicious Event Feed
+       ===================================================================== -->
+  <row>
+    <panel>
+      <title>Events by Sourcetype</title>
+      <chart>
+        <search>
+          <query>index=$index_tok$ earliest=$time_range.earliest$ latest=$time_range.latest$
+| stats count by sourcetype
+| sort -count</query>
+        </search>
+        <option name="charting.chart">bar</option>
+        <option name="charting.chart.orientation">horizontal</option>
+        <option name="charting.drilldown">all</option>
+      </chart>
+    </panel>
+    <panel>
+      <title>High-Severity Event Feed</title>
+      <table>
+        <search>
+          <query>index=$index_tok$ severity IN ("high","critical")
+earliest=$time_range.earliest$ latest=$time_range.latest$
+| eval src=coalesce(src_ip, IpAddress, clientip, SourceIp, "N/A")
+| eval user=coalesce(TargetUserName, SubjectUserName, user, RunAsUser, "N/A")
+| eval event_id=coalesce(EventCode, EventID, "N/A")
+| table _time, severity, sourcetype, src, user, event_id, host
+| sort -_time
+| head 50</query>
+        </search>
+        <option name="drilldown">row</option>
+        <option name="count">15</option>
+        <format type="color" field="severity">
+          <colorPalette type="map">{"critical": "#D93F3C", "high": "#F7902B"}</colorPalette>
+        </format>
+      </table>
+    </panel>
+  </row>
+</dashboard>

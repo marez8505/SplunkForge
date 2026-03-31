@@ -1,0 +1,159 @@
+# SplunkForge Authentication Detection Rules
+# MITRE ATT&CK Tactics: Credential Access, Initial Access
+
+- id: AUTH-001
+  name: "Brute Force - Multiple Failed Logins from Single Source"
+  description: "Detects multiple failed Windows authentication attempts from a single source
+    IP, indicative of a brute force or password spraying attack."
+  mitre_attack:
+    tactic: "Credential Access"
+    technique: "T1110.001"
+    technique_name: "Brute Force: Password Guessing"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4625
+    | bucket _time span=10m
+    | stats count as failed_attempts, dc(TargetUserName) as distinct_users,
+            values(TargetUserName) as targeted_users
+      by _time, IpAddress
+    | where failed_attempts > 10
+    | eval alert_type="Brute Force - Multiple Failed Logins"
+    | sort -failed_attempts
+  data_sources:
+    - "Windows Security Event Log (EventCode 4625)"
+  false_positive_notes: >
+    Service accounts with expired passwords, password rotation tools,
+    misconfigured applications retrying authentication.
+  threshold: 10 failed attempts in 10 minutes
+  references:
+    - "https://attack.mitre.org/techniques/T1110/001/"
+    - "https://docs.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4625"
+
+- id: AUTH-002
+  name: "Password Spraying - Low Failure Rate Across Many Accounts"
+  description: "Detects password spraying: low failure count per username but targeting
+    many different accounts from a single source — a technique to avoid account lockout."
+  mitre_attack:
+    tactic: "Credential Access"
+    technique: "T1110.003"
+    technique_name: "Brute Force: Password Spraying"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4625
+    | bucket _time span=30m
+    | stats dc(TargetUserName) as distinct_users,
+            count as total_attempts,
+            values(TargetUserName) as users
+      by _time, IpAddress
+    | where distinct_users > 10 AND total_attempts < 100
+    | eval attempts_per_user=round(total_attempts/distinct_users,2)
+    | where attempts_per_user < 5
+    | eval alert_type="Password Spraying"
+    | sort -distinct_users
+  data_sources:
+    - "Windows Security Event Log (EventCode 4625)"
+  false_positive_notes: >
+    Vulnerability scanners, password audit tools. Filter known scanner IPs.
+  references:
+    - "https://attack.mitre.org/techniques/T1110/003/"
+
+- id: AUTH-003
+  name: "Brute Force Followed by Successful Login (Same Source)"
+  description: "Detects a successful login from a source IP that previously generated
+    multiple failed logins — high-confidence indicator of successful brute force."
+  mitre_attack:
+    tactic: "Credential Access"
+    technique: "T1110.001"
+    technique_name: "Brute Force: Password Guessing"
+  severity: critical
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode IN (4624, 4625)
+    | eval event_type=case(EventCode==4624,"success", EventCode==4625,"failure", true(), "unknown")
+    | bucket _time span=1h
+    | stats count(eval(event_type="failure")) as failures,
+            count(eval(event_type="success")) as successes
+      by _time, IpAddress
+    | where failures > 10 AND successes > 0
+    | eval brute_force_success=1
+    | eval alert_type="Brute Force: Successful Login After Failures"
+    | sort -failures
+  data_sources:
+    - "Windows Security Event Log (EventCode 4624, 4625)"
+  false_positive_notes: >
+    Legitimate users entering wrong password before success. Tune threshold
+    based on environment baseline.
+  severity_rationale: >
+    Critical because this represents a completed attack, not just an attempt.
+  references:
+    - "https://attack.mitre.org/techniques/T1110/"
+
+- id: AUTH-004
+  name: "Explicit Credential Use - Pass the Hash / Over-Pass the Hash Indicator"
+  description: "Detects Event ID 4648 (explicit credential use) from unusual processes,
+    which can indicate pass-the-hash or pass-the-ticket lateral movement."
+  mitre_attack:
+    tactic: "Lateral Movement"
+    technique: "T1550.002"
+    technique_name: "Use Alternate Authentication Material: Pass the Hash"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4648
+    | eval suspicious_process=if(
+        match(ProcessName,"(?i)(powershell|cmd|wscript|cscript|mshta|rundll32|regsvr32|certutil)"),
+        1, 0)
+    | where suspicious_process=1
+    | stats count by SubjectUserName, TargetUserName, TargetServerName, ProcessName, IpAddress
+    | sort -count
+  data_sources:
+    - "Windows Security Event Log (EventCode 4648)"
+  false_positive_notes: >
+    Runas command, scheduled tasks running as different users. Whitelist known
+    administrative processes.
+  references:
+    - "https://attack.mitre.org/techniques/T1550/002/"
+
+- id: AUTH-005
+  name: "Account Lockout Storm - Multiple Accounts Locked"
+  description: "Detects multiple account lockouts within a short time window,
+    which may indicate automated brute force or credential stuffing."
+  mitre_attack:
+    tactic: "Credential Access"
+    technique: "T1110"
+    technique_name: "Brute Force"
+  severity: medium
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode=4740
+    | bucket _time span=15m
+    | stats count as lockouts, values(TargetUserName) as locked_accounts
+      by _time
+    | where lockouts > 3
+    | eval alert_type="Account Lockout Storm"
+  data_sources:
+    - "Windows Security Event Log (EventCode 4740)"
+  false_positive_notes: >
+    Legitimate password change propagation failures, service account resets.
+  references:
+    - "https://attack.mitre.org/techniques/T1110/"
+
+- id: AUTH-006
+  name: "New Local Admin Account Created"
+  description: "Detects creation of a new local user account followed by addition
+    to the local administrators group — common attacker persistence technique."
+  mitre_attack:
+    tactic: "Persistence"
+    technique: "T1136.001"
+    technique_name: "Create Account: Local Account"
+  severity: high
+  spl: |
+    index=main sourcetype="WinEventLog:Security" EventCode IN (4720, 4732)
+    | eval event_type=case(EventCode==4720,"account_created", EventCode==4732,"admin_group_add", true(), "other")
+    | transaction SubjectUserName maxspan=5m
+    | eval both_events=if(match(event_type,"account_created") AND match(event_type,"admin_group_add"), 1, 0)
+    | where both_events=1 OR EventCode=4732
+    | table _time, ComputerName, SubjectUserName, TargetUserName, event_type
+  data_sources:
+    - "Windows Security Event Log (EventCode 4720, 4732)"
+  false_positive_notes: >
+    IT helpdesk creating user accounts. Verify with change management records.
+  references:
+    - "https://attack.mitre.org/techniques/T1136/001/"

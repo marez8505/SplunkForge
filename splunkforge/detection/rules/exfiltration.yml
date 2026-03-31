@@ -1,0 +1,138 @@
+# SplunkForge Data Exfiltration Detection Rules
+# MITRE ATT&CK Tactics: Exfiltration, Collection
+
+- id: EXFIL-001
+  name: "DNS Tunneling - Abnormally Long DNS Subdomain Queries"
+  description: "Detects DNS tunneling by identifying DNS queries with unusually
+    long subdomain names (>50 chars) which encode data being exfiltrated."
+  mitre_attack:
+    tactic: "Exfiltration"
+    technique: "T1048.003"
+    technique_name: "Exfiltration Over Alternative Protocol: Exfiltration Over Unencrypted Non-C2 Protocol"
+  severity: critical
+  spl: |
+    index=main sourcetype="stream:dns"
+    | eval query_length=len(query)
+    | eval subdomain_count=mvcount(split(query, "."))
+    | where query_length > 50 AND subdomain_count > 4
+    | stats count as query_count, avg(query_length) as avg_length,
+            dc(query) as unique_queries
+      by src_ip, host
+    | where query_count > 20
+    | eval alert_type="DNS Tunneling Indicator"
+    | sort -query_count
+  data_sources:
+    - "DNS query logs (stream:dns)"
+  false_positive_notes: >
+    Some CDNs use long CNAME chains. Baseline normal DNS query length
+    distribution for your environment. Focus on TXT and NULL record types.
+  references:
+    - "https://attack.mitre.org/techniques/T1048/003/"
+
+- id: EXFIL-002
+  name: "Bulk Data Upload to External Cloud Storage"
+  description: "Detects large outbound transfers to cloud storage services
+    (Dropbox, OneDrive, Box, Google Drive) that may indicate data theft."
+  mitre_attack:
+    tactic: "Exfiltration"
+    technique: "T1567.002"
+    technique_name: "Exfiltration Over Web Service: Exfiltration to Cloud Storage"
+  severity: high
+  spl: |
+    index=main sourcetype="proxy"
+    | where match(url, "(?i)(dropbox|onedrive|box\.com|drive\.google|sharepoint|wetransfer|sendspace)")
+      AND (http_method="POST" OR http_method="PUT")
+    | stats sum(bytes_out) as total_bytes, count as upload_count,
+            dc(url) as distinct_endpoints
+      by src_ip, _time
+    | where total_bytes > 10000000
+    | eval total_mb=round(total_bytes/1048576, 2)
+    | eval alert_type="Cloud Storage Exfiltration"
+    | sort -total_bytes
+  data_sources:
+    - "Web proxy logs"
+  false_positive_notes: >
+    Legitimate business use of cloud storage. Establish per-user upload baselines.
+    Alert on deviations from normal patterns, not absolute thresholds.
+  references:
+    - "https://attack.mitre.org/techniques/T1567/002/"
+
+- id: EXFIL-003
+  name: "Large Outbound Transfer to Non-Business IP"
+  description: "Detects abnormally large outbound data transfers to external IPs
+    that are not known business partners or CDNs."
+  mitre_attack:
+    tactic: "Exfiltration"
+    technique: "T1048"
+    technique_name: "Exfiltration Over Alternative Protocol"
+  severity: high
+  spl: |
+    index=main (sourcetype="pan:traffic" OR sourcetype="netflow")
+    | where action="allow" AND NOT match(dst_ip,
+        "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)")
+    | stats sum(bytes_sent) as total_out, count as connections,
+            values(dst_port) as ports
+      by src_ip, dst_ip
+    | where total_out > 50000000
+    | eval total_mb=round(total_out/1048576, 2)
+    | eval alert_type="Large External Transfer"
+    | sort -total_out
+  data_sources:
+    - "Firewall traffic logs"
+    - "NetFlow"
+  false_positive_notes: >
+    Software updates, backup jobs, video conferencing. Whitelist CDN ranges,
+    known update servers, and authorized data transfer IPs.
+  references:
+    - "https://attack.mitre.org/techniques/T1048/"
+
+- id: EXFIL-004
+  name: "Staging Directory Activity - Bulk File Copy to Temp"
+  description: "Detects bulk file copying to common staging locations (Temp,
+    AppData) prior to exfiltration — a key pre-exfiltration indicator."
+  mitre_attack:
+    tactic: "Collection"
+    technique: "T1074.001"
+    technique_name: "Data Staged: Local Data Staging"
+  severity: medium
+  spl: |
+    index=main sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=11
+    | eval staging_dir=if(match(TargetFilename,
+        "(?i)(\\\\Temp\\\\|\\\\AppData\\\\Local\\\\Temp|\\\\ProgramData\\\\)"), 1, 0)
+    | where staging_dir=1
+    | bucket _time span=5m
+    | stats count as file_creates, values(TargetFilename) as files
+      by _time, Computer, Image
+    | where file_creates > 20
+    | eval alert_type="Bulk File Staging"
+    | sort -file_creates
+  data_sources:
+    - "Sysmon (EventCode 11)"
+  false_positive_notes: >
+    Software installers, update clients, archive extraction tools.
+    Correlate with network activity for higher confidence.
+  references:
+    - "https://attack.mitre.org/techniques/T1074/001/"
+
+- id: EXFIL-005
+  name: "USB Device Connected - Possible Data Theft"
+  description: "Detects USB removable storage device connection events,
+    a common insider threat exfiltration vector."
+  mitre_attack:
+    tactic: "Exfiltration"
+    technique: "T1052.001"
+    technique_name: "Exfiltration over Physical Medium: Exfiltration over USB"
+  severity: medium
+  spl: |
+    index=main sourcetype="WinEventLog:System"
+    (EventCode=20001 OR EventCode=20003 OR message="*USB*storage*connected*")
+    | stats count by ComputerName, _time, message
+    | eval alert_type="USB Device Connected"
+  data_sources:
+    - "Windows System Event Log"
+    - "Endpoint DLP solutions"
+  false_positive_notes: >
+    Authorized peripheral devices. Maintain approved device whitelist and
+    alert on unknown device IDs.
+  references:
+    - "https://attack.mitre.org/techniques/T1052/001/"
